@@ -24,9 +24,11 @@ Two applets are installed on every card.
 | INS | Command | Input | P1/P2 | Output |
 |------|---------|-------|-------|--------|
 | 0x01 | GET_PUBLIC_KEY | — | 00/00 | 64 bytes (X ‖ Y) |
-| 0x02 | SIGN | 32-byte hash | P1=01 compute+store rentalId · P2=01 clear rentalId | 72 bytes (r[32] ‖ s[32] ‖ counter[8]) |
+| 0x02 | SIGN | 32-byte hash; with P1=01, optionally followed by the 20-byte escrow address | P1=01 compute+store rentalId · P2=01 clear rentalId | 72 bytes (r[32] ‖ s[32] ‖ counter[8]) |
 | 0x03 | GET_COUNTER | — | 00/00 | 8 bytes big-endian |
 | 0x04 | GET_RENTAL_ID | — | 00/00 | 32 bytes (sha256, all zeros = none active) |
+
+With P1=01 the card stores the rental's id for the single-tap end. It must equal what the rental's escrow derives: `sha256(escrow ‖ cardKeyHash ‖ counter)` when the host sends the escrow address after the hash (an escrow whose `computeRentalId` mixes in its own address), `sha256(cardKeyHash ‖ counter)` when it sends the hash alone (an escrow that does not). Only the hash is signed.
 
 The card uses its hardware P-256 accelerator (`ALG_ECDSA_SHA_256`), so the input hash is SHA-256'd again internally before signing — both sides must account for that. Signatures are raw 64-byte `(r, s)`; DER-to-raw conversion happens inside the applet.
 

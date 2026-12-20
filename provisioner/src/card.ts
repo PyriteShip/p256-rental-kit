@@ -74,7 +74,7 @@ export async function readCardCounter(reader: CardReader): Promise<bigint> {
 export async function signHash(
   reader: CardReader,
   hash32: Buffer,
-  options?: { p1?: number; p2?: number },
+  options?: { p1?: number; p2?: number; escrow?: Buffer },
 ): Promise<{ r: string; s: string; counter: bigint }> {
   await selectApplet(reader);
 

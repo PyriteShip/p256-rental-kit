@@ -41,13 +41,27 @@ export function buildGetPublicKeyApdu(): Buffer {
  *               value (read via GET_COUNTER earlier in the same session).
  * @param options.p1 P1 byte: 0x01 = compute & store rentalId (StartRental).
  * @param options.p2 P2 byte: 0x01 = clear rentalIdStore (EndRental).
+ * @param options.escrow With P1=0x01: the 20-byte address of the rental's escrow.
+ *               The card then stores sha256(escrow || cardKeyHash || counter), the
+ *               id of an escrow whose computeRentalId mixes in its own address.
+ *               Omit it for an escrow that does not; the card stores
+ *               sha256(cardKeyHash || counter).
  * Response: 72 bytes — r[32] || s[32] || counter[8] (counter big-endian).
  */
-export function buildSignApdu(hash32: Buffer, options?: { p1?: number; p2?: number }): Buffer {
+export function buildSignApdu(
+  hash32: Buffer,
+  options?: { p1?: number; p2?: number; escrow?: Buffer },
+): Buffer {
   if (hash32.length !== 32) throw new Error("Hash must be 32 bytes");
   const p1 = options?.p1 ?? 0x00;
   const p2 = options?.p2 ?? 0x00;
-  return Buffer.from([CLA, INS_SIGN, p1, p2, 0x20, ...hash32, 0x48]);
+  const escrow = options?.escrow;
+  if (escrow === undefined) {
+    return Buffer.from([CLA, INS_SIGN, p1, p2, 0x20, ...hash32, 0x48]);
+  }
+  if (p1 !== 0x01) throw new Error("An escrow address is only sent with P1=0x01");
+  if (escrow.length !== 20) throw new Error("Escrow address must be 20 bytes");
+  return Buffer.from([CLA, INS_SIGN, p1, p2, 0x34, ...hash32, ...escrow, 0x48]);
 }
 
 /**

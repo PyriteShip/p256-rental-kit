@@ -18,8 +18,15 @@ import javacardx.crypto.Cipher;
  *                               r[32] || s[32] || counter[8] (72 bytes), where
  *                               `counter` is the value just consumed.
  *                               P1/P2 control rentalIdStore:
- *                                 P1=0x01 → compute sha256(cardKeyHash || counter)
- *                                           and overwrite rentalIdStore (StartRental).
+ *                                 P1=0x01 → compute the rentalId and store it
+ *                                           (StartRental). With 52 data bytes,
+ *                                           hash[32] || escrow[20], it is
+ *                                           sha256(escrow || cardKeyHash || counter),
+ *                                           RentalEscrow.computeRentalId for an escrow
+ *                                           that scopes card rental ids to itself.
+ *                                           With the 32-byte hash alone it is
+ *                                           sha256(cardKeyHash || counter), the id of
+ *                                           an escrow that does not.
  *                                           REFUSED with 6985 if a rentalId is already
  *                                           stored (no silent overwrite; counter is not
  *                                           consumed) — clear it via INS 0x05 first.
@@ -65,6 +72,10 @@ public class ToolRentalApplet extends Applet implements CardKeyShareable {
     private static final byte INS_GET_COUNTER     = (byte) 0x03;
     private static final byte INS_GET_RENTAL_ID   = (byte) 0x04;
     private static final byte INS_CLEAR_RENTAL_ID = (byte) 0x05;
+
+    // ── SIGN data lengths ─────────────────────────────────────────────────────
+    private static final short HASH_LEN   = (short) 32;
+    private static final short ESCROW_LEN = (short) 20;
 
     // ── P-256 (secp256r1) curve parameters ──────────────────────────────��────
     private static final byte[] P256_P = {
@@ -114,9 +125,11 @@ public class ToolRentalApplet extends Applet implements CardKeyShareable {
     // NDEF applet — some J3R180 firmware revisions throw 6F00 from a
     // MessageDigest.doFinal running inside a server-context Shareable invocation.
     private byte[]        cardKeyHashStore;
-    // Persistent 32-byte rental ID derived as sha256(cardKeyHashStore || counter)
-    // when SIGN is called with P1=0x01 (StartRental). Cleared when SIGN is
-    // called with P2=0x01 (EndRental). All zeros means no active rental.
+    // Persistent 32-byte rental ID derived when SIGN is called with P1=0x01
+    // (StartRental): sha256(escrow || cardKeyHashStore || counter) when the host
+    // passes the escrow address after the hash, sha256(cardKeyHashStore || counter)
+    // when it does not. Cleared when SIGN is called with P2=0x01 (EndRental). All
+    // zeros means no active rental.
     private byte[]        rentalIdStore;
 
     // ── Replay-prevention counter (persistent) ────────────────────────────────
@@ -248,8 +261,8 @@ public class ToolRentalApplet extends Applet implements CardKeyShareable {
      *
      * Command:  CLA=00 INS=04 P1=00 P2=00 Le=20
      * Response: 32 bytes — the current rentalIdStore. All zeros indicates no
-     *           active rental. Non-zero is sha256(cardKeyHash || counter) set
-     *           by a prior SIGN with P1=0x01.
+     *           active rental. Non-zero is the rentalId a prior SIGN with P1=0x01
+     *           stored (see handleSign for its two derivations).
      */
     private void handleGetRentalId(APDU apdu) {
         apdu.setOutgoing();
@@ -313,13 +326,29 @@ public class ToolRentalApplet extends Applet implements CardKeyShareable {
      * INS 0x02 SIGN
      *
      * Command:  CLA=00 INS=02 P1=xx P2=xx Lc=20 [32-byte hash] Le=48
+     *           CLA=00 INS=02 P1=01 P2=00 Lc=34 [32-byte hash][20-byte escrow] Le=48
      * Response: 72 bytes — r[32] || s[32] || counter[8] (counter big-endian,
      *           upper 6 bytes zero).
      *
      * P1/P2 control rentalIdStore:
-     *   P1=0x01 → after signing, compute sha256(cardKeyHashStore || counter)
-     *             and overwrite rentalIdStore. Used by StartRental so the card
-     *             remembers which rental it's participating in.
+     *   P1=0x01 → after signing, compute the rentalId and overwrite
+     *             rentalIdStore. Used by StartRental so the card remembers
+     *             which rental it's participating in. The id must equal the
+     *             one the rental's escrow derives, and that depends on the
+     *             escrow:
+     *               Lc=34 → sha256(escrow || cardKeyHashStore || counter), a
+     *                       60-byte preimage. The escrow address is the 20
+     *                       bytes after the hash. For an escrow whose
+     *                       computeRentalId mixes in its own address, so the
+     *                       same card and counter give a different id on each
+     *                       escrow.
+     *               Lc=20 → sha256(cardKeyHashStore || counter), a 40-byte
+     *                       preimage. For an escrow whose computeRentalId
+     *                       does not.
+     *             Only the hash is signed. The escrow bytes select the stored
+     *             pointer and nothing else: the hash already commits to the
+     *             escrow through its EIP-712 domain, and a host that passes a
+     *             different address only stores an id no rental has.
      *   P2=0x01 → after signing, clear rentalIdStore to all zeros. Used by
      *             EndRental to reset for the next rental cycle.
      *   P1=0x00, P2=0x00 → don't touch rentalIdStore (default, backward-compatible).
@@ -345,7 +374,10 @@ public class ToolRentalApplet extends Applet implements CardKeyShareable {
         byte p2 = buf[ISO7816.OFFSET_P2];
         short dataLen = apdu.setIncomingAndReceive();
 
-        if (dataLen != 32) {
+        // The 32-byte hash alone, or (StartRental only) the hash followed by the
+        // 20-byte escrow address the rentalId is scoped to.
+        boolean scoped = p1 == (byte) 0x01 && dataLen == (short) (HASH_LEN + ESCROW_LEN);
+        if (dataLen != HASH_LEN && !scoped) {
             ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
         }
 
@@ -377,7 +409,7 @@ public class ToolRentalApplet extends Applet implements CardKeyShareable {
         signer.init(privateKey, Signature.MODE_SIGN);
 
         // DER-encoded ECDSA signature can be up to 72 bytes.
-        short sigLen = signer.sign(buf, ISO7816.OFFSET_CDATA, (short) 32, scratch, (short) 0);
+        short sigLen = signer.sign(buf, ISO7816.OFFSET_CDATA, HASH_LEN, scratch, (short) 0);
 
         // Decode DER signature to raw (r || s): each is 32 bytes big-endian.
         short outLen = derToRaw(scratch, sigLen);
@@ -392,10 +424,14 @@ public class ToolRentalApplet extends Applet implements CardKeyShareable {
 
         // ── P1/P2: rentalIdStore management ──────────────────────────────
         if (p1 == (byte) 0x01) {
-            // StartRental: compute rentalId = sha256(cardKeyHashStore || counter)
-            // and overwrite rentalIdStore. The 8-byte counter is already in
-            // scratch[64..71] from the append above.
+            // StartRental: compute rentalId = sha256([escrow ||] cardKeyHashStore ||
+            // counter) and overwrite rentalIdStore. The escrow address, when the
+            // host passed one, is still in the APDU buffer after the hash; the
+            // 8-byte counter is already in scratch[64..71] from the append above.
             MessageDigest md = MessageDigest.getInstance(MessageDigest.ALG_SHA_256, false);
+            if (scoped) {
+                md.update(buf, (short) (ISO7816.OFFSET_CDATA + HASH_LEN), ESCROW_LEN);
+            }
             md.update(cardKeyHashStore, (short) 0, (short) 32);
             md.doFinal(scratch, (short) 64, (short) 8, rentalIdStore, (short) 0);
         } else if (p2 == (byte) 0x01) {
